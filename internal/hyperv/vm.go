@@ -92,6 +92,7 @@ func BuildCreateVMScript(p CreateVMParams) (string, error) {
 	fmt.Fprintf(&b, "$virtualizationBasedSecurityOptOut = %s\n", PSBool(p.VirtualizationBasedSecurityOptOut))
 	fmt.Fprintf(&b, "$creationOwnershipMarker = %s\n", PSLit(p.CreationOwnershipMarker))
 	fmt.Fprintf(&b, "$managedMetadata = %s\n", PSLit(p.ManagedMetadata))
+	fmt.Fprintf(&b, "$imageBuilder = %s\n", PSBool(strings.HasPrefix(p.ManagedMetadata, LinuxImageBuilderMetadataPrefix)))
 	fmt.Fprintf(&b, "$requiredFreeGB = %d\n", int64(p.RequiredFreeSpaceGB))
 
 	storagePath := p.VHDPath
@@ -163,6 +164,9 @@ if ($creationOwnershipMarker) {
     Set-VM -Name $name -Notes $creationOwnershipMarker
 } elseif ($managedMetadata) {
     Set-VM -Name $name -Notes $managedMetadata
+}
+if ($imageBuilder) {
+    Set-VM -Name $name -AutomaticCheckpointsEnabled $false -ErrorAction Stop
 }
 
 $virtualizationBasedSecurityOptOutApplied = $false

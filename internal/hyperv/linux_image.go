@@ -1251,7 +1251,7 @@ func BuildLinuxImageBuilderAttachScript(p LinuxImageBuilderAttachParams) (string
 	if strings.TrimSpace(p.VMName) == "" || strings.TrimSpace(p.VHDXPath) == "" || strings.TrimSpace(p.StatePath) == "" {
 		return "", fmt.Errorf("builder VM, staging VHDX, and state path are required")
 	}
-	body := fmt.Sprintf(`
+	body := linuxImageDiskReferencesPowerShell + fmt.Sprintf(`
 $name = %s
 $vhdx = [IO.Path]::GetFullPath(%s)
 $statePath = %s
@@ -1261,12 +1261,17 @@ if (-not (Test-Path -LiteralPath $vhdx -PathType Leaf)) { throw "STAGING_VHDX_MI
 if ($vm.State -ne 'Off') {
     Stop-VM -Name $name -Force -ErrorAction Stop | Out-Null
 }
-$allAttachments = @(Get-VM | Get-VMHardDiskDrive -ErrorAction SilentlyContinue | Where-Object {
-    $_.Path -and [IO.Path]::GetFullPath([string]$_.Path).Equals($vhdx, [StringComparison]::OrdinalIgnoreCase)
-})
-if ($allAttachments.Count -gt 1 -or ($allAttachments.Count -eq 1 -and $allAttachments[0].VMName -cne $name)) {
+Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ErrorAction Stop
+if (@(Get-VMSnapshot -VM $vm -ErrorAction Stop).Count -ne 0) {
+    throw 'BUILDER_CHECKPOINTS_PRESENT: preserve existing checkpoints and finish their recovery before preparing an image'
+}
+$references = @(Get-LabLinkVHDReferences $vhdx @(Get-VM -ErrorAction Stop))
+if ($references.Count -gt 1 -or ($references.Count -eq 1 -and
+    ($references[0].VMId -ne $vm.Id -or $references[0].SnapshotId -or
+     -not ([IO.Path]::GetFullPath([string]$references[0].Drive.Path)).Equals($vhdx,[StringComparison]::OrdinalIgnoreCase)))) {
     throw "STAGING_VHDX_IN_USE: '$vhdx'"
 }
+$allAttachments = @($references | ForEach-Object Drive)
 $existing = @(Get-VMHardDiskDrive -VMName $name -ErrorAction Stop)
 if ($allAttachments.Count -eq 0 -and $existing.Count -ne 1) {
     throw "BUILDER_DATA_DISK_UNEXPECTED: builder must have exactly one OS disk before operation-owned attach"
@@ -1350,6 +1355,7 @@ $ip = $null
 while ($attempts -lt 2) {
     $attempts++
     $vm = Get-VM -Name $name -ErrorAction Stop
+    Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ErrorAction Stop
     $startedThisAttempt = $false
     $attemptStarted = Get-Date
     if ($vm.State -ne 'Running') {
@@ -1580,7 +1586,7 @@ func BuildLinuxImageBuilderDetachScript(p LinuxImageBuilderDetachParams) (string
 		detachedStatus = "diagnostic_detached"
 		detachedFields["diagnostic_state"] = "$reason"
 	}
-	body := fmt.Sprintf(`
+	body := linuxImageDiskReferencesPowerShell + fmt.Sprintf(`
 $name = %s
 $vhdx = [IO.Path]::GetFullPath(%s)
 $statePath = %s
@@ -1588,10 +1594,31 @@ $retain = %s
 $reason = %s
 $vm = Get-VM -Name $name -ErrorAction Stop
 if ($vm.State -ne 'Off') { Stop-VM -Name $name -Force -ErrorAction Stop | Out-Null }
-$owned = @(Get-VMHardDiskDrive -VMName $name -ErrorAction Stop | Where-Object {
-    $_.Path -and [IO.Path]::GetFullPath([string]$_.Path).Equals($vhdx, [StringComparison]::OrdinalIgnoreCase)
-})
-if ($owned.Count -gt 1) { throw "BUILDER_OWNED_DISK_DUPLICATE: '$vhdx'" }
+Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ErrorAction Stop
+$deadline = [DateTime]::UtcNow.AddSeconds(60)
+do {
+    $referenceError = $null
+    try {
+        $references = @(Get-LabLinkVHDReferences $vhdx @($vm))
+    } catch {
+        $referenceError = $_
+    }
+    if (-not $referenceError) {
+        if (@($references | Where-Object SnapshotId).Count -ne 0) {
+            throw "BUILDER_CHECKPOINT_DISK_IN_USE: '$vhdx'; preserve existing checkpoints"
+        }
+        if ($references.Count -gt 1) { throw "BUILDER_OWNED_DISK_DUPLICATE: '$vhdx'" }
+        $owned = @($references | ForEach-Object Drive)
+        $merging = ($owned.Count -eq 1 -and
+            -not ([IO.Path]::GetFullPath([string]$owned[0].Path)).Equals($vhdx,[StringComparison]::OrdinalIgnoreCase)) -or
+            ($owned.Count -eq 0 -and @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop).Count -ne 1)
+        if (-not $merging) { break }
+    }
+    if ([DateTime]::UtcNow -ge $deadline) {
+        throw "BUILDER_DISK_DETACH_FAILED: checkpoint merge/reference inspection did not settle for '$vhdx': $referenceError"
+    }
+    Start-Sleep -Seconds 1
+} while ($true)
 if ($retain) {
     if ($owned.Count -ne 1) { throw "DIAGNOSTIC_DISK_NOT_ATTACHED: '$vhdx'" }
     %s
@@ -1601,10 +1628,9 @@ if ($retain) {
 foreach ($drive in $owned) {
     Remove-VMHardDiskDrive -VMHardDiskDrive $drive -ErrorAction Stop
 }
-$remaining = @(Get-VMHardDiskDrive -VMName $name -ErrorAction Stop | Where-Object {
-    $_.Path -and [IO.Path]::GetFullPath([string]$_.Path).Equals($vhdx, [StringComparison]::OrdinalIgnoreCase)
-})
+$remaining = @(Get-LabLinkVHDReferences $vhdx @($vm))
 if ($remaining.Count -ne 0) { throw "BUILDER_DISK_DETACH_FAILED: '$vhdx'" }
+Assert-LabLinkVHDUnreferenced $vhdx
 %s
 [pscustomobject]@{ status=%s; detached=$true; vhdx_path=$vhdx; builder_state=[string](Get-VM -Name $name).State; reason=$reason } | ConvertTo-Json -Compress
 `, PSLit(p.VMName), PSLit(p.VHDXPath), PSLit(p.StatePath), PSBool(p.Retain), PSLit(p.Reason),
@@ -1661,7 +1687,7 @@ func BuildLinuxImagePublishScript(p LinuxImagePublishParams) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	body := fmt.Sprintf(`
+	body := linuxImageDiskReferencesPowerShell + fmt.Sprintf(`
 $stagedVHDX = %s
 $finalVHDX = %s
 $metadataPath = %s
@@ -1670,12 +1696,14 @@ $metadataJSON = %s
 $expectedSize = %s
 $expectedHash = %s
 if (-not (Test-Path -LiteralPath $stagedVHDX -PathType Leaf)) { throw "STAGED_VHDX_NOT_FOUND: '$stagedVHDX'" }
+Assert-LabLinkVHDUnreferenced $stagedVHDX
 $staged = Get-VHD -Path $stagedVHDX -ErrorAction Stop
 if ("$($staged.VhdType)" -ne 'Dynamic' -or [int64]$staged.BlockSize -ne 1MB -or [int64]$staged.Size -ne $expectedSize) {
     throw "STAGED_VHDX_INVALID: type, block size, or virtual size is invalid"
 }
 $actualHash = (Get-FileHash -LiteralPath $stagedVHDX -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actualHash -cne $expectedHash) { throw "STAGED_VHDX_HASH_MISMATCH: expected $expectedHash, got $actualHash" }
+Assert-LabLinkVHDUnreferenced $stagedVHDX
 $contentDir = Split-Path -Parent $finalVHDX
 New-Item -ItemType Directory -Force -Path $contentDir | Out-Null
 if (-not (Test-Path -LiteralPath $finalVHDX -PathType Leaf)) {

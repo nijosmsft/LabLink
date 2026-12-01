@@ -48,8 +48,16 @@ operations to the operator's separate database.
 An orchestrator management IP change refreshes its own registered endpoint and
 every active child's LabLink relay endpoint together, including offline guests.
 Relay ports, guest private IPs, isolation rules and per-guest NAT settings remain
-unchanged. Cached old connections are discarded; reboot waits and new port-forward
-connections use the refreshed registrations.
+unchanged. New calls use the refreshed registrations; active RPCs on retired
+connections may finish within a one-minute drain period instead of being
+canceled immediately. Reboot waits and new port-forward connections follow the
+refreshed endpoints.
+
+If adding an isolated network loses its appliance-configuration reply, LabLink
+refreshes the endpoint and inspects that same operation's live state. It reports
+recovered success only when policy, guest/relay/NAT mappings and the exact
+Hyper-V switch/NIC binding match. Creation is never blindly replayed; an
+unverified outcome reports the existing network ID for diagnosis.
 
 Inside the orchestrator, the agent watches its management IPv4 even while MCP is
 disconnected. On a change it marks the appliance unready, rebinds its relays and

@@ -914,6 +914,14 @@ func addSimpleIsolatedNetworkHandler(deps *isolatedLifecycleDeps) server.ToolHan
 			return simpleIsolatedResult("**Resolved isolated network**", plan), nil
 		}
 		run := func(ctx context.Context, gated mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			dns, err := discoverOrchestratorDNS(ctx, deps, orchestrator)
+			if err != nil {
+				return isolatedError(err)
+			}
+			encodedDNS, err := json.Marshal(dns)
+			if err != nil {
+				return isolatedError(err)
+			}
 			createReq := gated
 			createReq.Params.Arguments = map[string]any{
 				"target": target.Name, "name": names.HyperVSwitchName,
@@ -953,14 +961,6 @@ Set-VMNetworkAdapter -VMNetworkAdapter $adapter[0] -StaticMacAddress %s -ErrorAc
 			if err := json.Unmarshal([]byte(jsonExtract(out)), &identity); err != nil {
 				return isolatedError(err)
 			}
-			dns, err := discoverOrchestratorDNS(ctx, deps, orchestrator)
-			if err != nil {
-				return isolatedError(err)
-			}
-			encodedDNS, err := json.Marshal(dns)
-			if err != nil {
-				return isolatedError(err)
-			}
 			now := isolatedNow()
 			record := isolatedstate.PrivateNetwork{
 				ID: networkID.String(), OrchestratorID: orchestrator.ID,
@@ -970,7 +970,7 @@ Set-VMNetworkAdapter -VMNetworkAdapter $adapter[0] -StaticMacAddress %s -ErrorAc
 				SubnetIndex:           subnetIndex, CIDR: prefix.String(),
 				GatewayIPv4:     isolated.PrivateGateway(prefix).String(),
 				OrchestratorMAC: mac, DNSServersJSON: string(encodedDNS),
-				LifecycleState: isolatedstate.NetworkReady,
+				LifecycleState: isolatedstate.NetworkCreating,
 				CreatedAt:      now, UpdatedAt: now,
 			}
 			if err := deps.state.PutNetwork(ctx, record); err != nil {
@@ -983,6 +983,28 @@ Set-VMNetworkAdapter -VMNetworkAdapter $adapter[0] -StaticMacAddress %s -ErrorAc
 						ctx, deps, orchestrator.ID, nil)
 				},
 			); err != nil {
+				if !interruptedApplianceCall(ctx, err) {
+					return isolatedError(fmt.Errorf("network %s configuration failed; inspect this ID before retrying creation: %w", record.ID, err))
+				}
+				config, configErr := buildStaticApplianceConfig(ctx, deps, orchestrator.ID)
+				if configErr != nil {
+					return isolatedError(errors.Join(err, configErr))
+				}
+				recoveryErr := recoverNetworkConfiguration(ctx, 30*time.Second, time.Second,
+					config, deps.refreshEndpoints, func(ctx context.Context) (isolated.ApplianceSnapshot, error) {
+						return deps.appliance.InspectApplianceState(ctx, orchestrator.ID)
+					})
+				if recoveryErr == nil {
+					recoveryErr = verifyNetworkHostBinding(ctx, deps, target, orchestrator, record)
+				}
+				if recoveryErr != nil {
+					return isolatedError(fmt.Errorf("network %s configuration outcome is uncertain; inspect this ID before retrying creation: %w",
+						record.ID, errors.Join(err, recoveryErr)))
+				}
+			}
+			record.LifecycleState = isolatedstate.NetworkReady
+			record.UpdatedAt = isolatedNow()
+			if err := deps.state.PutNetwork(ctx, record); err != nil {
 				return isolatedError(err)
 			}
 			return simpleIsolatedResult("**Isolated network created**", record), nil
@@ -1059,6 +1081,9 @@ func createSimpleIsolatedVMHandler(deps *isolatedLifecycleDeps) server.ToolHandl
 		}
 		if !simpleActiveNetwork(network) {
 			return isolatedError(fmt.Errorf("network %s is not active", network.ID))
+		}
+		if network.LifecycleState != isolatedstate.NetworkReady {
+			return isolatedError(fmt.Errorf("network %s is %s, not verified ready", network.ID, network.LifecycleState))
 		}
 		orchestrator, err := deps.state.GetOrchestrator(ctx, network.OrchestratorID)
 		if err != nil {

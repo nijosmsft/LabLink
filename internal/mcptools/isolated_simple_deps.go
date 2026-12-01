@@ -76,21 +76,22 @@ type simpleLinuxCreator interface {
 }
 
 type isolatedLifecycleDeps struct {
-	server        *server.MCPServer
-	state         simpleIsolatedState
-	host          simpleIsolatedHost
-	appliance     simpleIsolatedAppliance
-	linux         simpleLinuxCreator
-	registry      *registry.Registry
-	pool          *agentclient.Pool
-	defaults      *vmconfig.Store
-	credentials   *credentials.Store
-	secrets       *secretstore.Store
-	audit         *audit.Log
-	enrollment    VMEnrollmentConfig
-	lease         LeaseGateConfig
-	serverVersion string
-	joinDomain    func(
+	server           *server.MCPServer
+	state            simpleIsolatedState
+	host             simpleIsolatedHost
+	appliance        simpleIsolatedAppliance
+	linux            simpleLinuxCreator
+	registry         *registry.Registry
+	pool             *agentclient.Pool
+	defaults         *vmconfig.Store
+	credentials      *credentials.Store
+	secrets          *secretstore.Store
+	audit            *audit.Log
+	enrollment       VMEnrollmentConfig
+	lease            LeaseGateConfig
+	serverVersion    string
+	refreshEndpoints func(context.Context) error
+	joinDomain       func(
 		context.Context,
 		string,
 		vmconfig.WindowsDomainJoin,
@@ -169,6 +170,7 @@ func NewIsolatedLifecycleDependencies(
 		joinDomain: executeWindowsDomainJoin,
 	}
 	deps.linux = productionSimpleLinuxCreator{deps: deps}
+	deps.refreshEndpoints = NewVMEndpointReconciler(reg, pool, store).Reconcile
 	return deps, nil
 }
 

@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.12] - 2026-11-30
+
+### Fixed
+
+- Retire refreshed agent connections without interrupting active RPCs, with a
+  bounded drain period and explicit reset diagnostics. Let gRPC reconnect
+  transiently failed channels rather than closing them under other operations.
+- Recover an interrupted isolated-network apply by refreshing its endpoint and
+  verifying the exact live policy, relay/NAT configuration and Hyper-V NIC/switch
+  binding. Do not replay creation or report an unverified network as ready.
+- Disable automatic checkpoints only on dedicated image builders. Detect
+  checkpoint disk-parent references, wait for an in-progress merge before
+  detaching, and refuse publication while any VM or checkpoint references the
+  staging VHDX.
+
 ## [0.10.11] - 2026-11-27
 
 ### Fixed

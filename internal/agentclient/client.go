@@ -3,6 +3,7 @@ package agentclient
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -11,8 +12,10 @@ import (
 	pb "github.com/nijosmsft/lablink/proto/agent"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 )
 
 const dialTimeout = 5 * time.Second
@@ -38,23 +41,28 @@ func (e Endpoint) ValidateStrict() error {
 
 // Pool manages cached gRPC connections to node agents.
 type Pool struct {
-	mu        sync.Mutex
-	conns     map[string]*grpc.ClientConn
-	token     string
-	transport security.ClientTransportConfig
+	mu           sync.Mutex
+	conns        map[string]*pooledConnection
+	retired      map[*pooledConnection]*time.Timer
+	closed       bool
+	drainTimeout time.Duration
+	token        string
+	transport    security.ClientTransportConfig
 }
 
 // NewPool creates a new connection pool with the given auth token.
 func NewPool(token string, transport security.ClientTransportConfig) *Pool {
 	return &Pool{
-		conns:     make(map[string]*grpc.ClientConn),
-		token:     token,
-		transport: transport,
+		conns:        make(map[string]*pooledConnection),
+		retired:      make(map[*pooledConnection]*time.Timer),
+		drainTimeout: time.Minute,
+		token:        token,
+		transport:    transport,
 	}
 }
 
 // GetClient returns a NodeAgent client for the given address, reusing connections.
-// Automatically reconnects if the cached connection is in a failed state.
+// gRPC reconnects transiently failed connections without canceling active RPCs.
 func (p *Pool) GetClient(address string, serverNameOverride ...string) (pb.NodeAgentClient, error) {
 	conn, err := p.getConn(address, serverNameOverride...)
 	if err != nil {
@@ -83,21 +91,21 @@ func (p *Pool) GetMTLSEndpointClient(endpoint Endpoint) (pb.NodeAgentClient, err
 	return p.GetEndpointClient(endpoint)
 }
 
-// ResetConnection drops the cached connection for an address, forcing a fresh dial on next use.
+// ResetConnection retires cached connections for an address. Active calls drain
+// for a bounded period; new callers obtain a fresh connection.
 func (p *Pool) ResetConnection(address string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	prefix := address + "|"
 	for cacheKey, conn := range p.conns {
 		if strings.HasPrefix(cacheKey, prefix) {
-			conn.Close()
+			p.retireLocked(conn, "address reset")
 			delete(p.conns, cacheKey)
 		}
 	}
 }
 
-// ResetEndpoint drops only the cached connection for the exact address and TLS
-// identity pair.
+// ResetEndpoint retires only the exact address and TLS identity pair.
 func (p *Pool) ResetEndpoint(endpoint Endpoint) {
 	endpoint.Address = strings.TrimSpace(endpoint.Address)
 	endpoint.TLSServerName = strings.TrimSpace(endpoint.TLSServerName)
@@ -108,14 +116,17 @@ func (p *Pool) ResetEndpoint(endpoint Endpoint) {
 	defer p.mu.Unlock()
 	cacheKey := fmt.Sprintf("%s|%s", endpoint.Address, endpoint.TLSServerName)
 	if conn, ok := p.conns[cacheKey]; ok {
-		conn.Close()
+		p.retireLocked(conn, "endpoint reset")
 		delete(p.conns, cacheKey)
 	}
 }
 
-func (p *Pool) getConn(address string, serverNameOverride ...string) (*grpc.ClientConn, error) {
+func (p *Pool) getConn(address string, serverNameOverride ...string) (*pooledConnection, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return nil, fmt.Errorf("agent connection pool is closed")
+	}
 
 	serverName := ""
 	if len(serverNameOverride) > 0 {
@@ -125,9 +136,9 @@ func (p *Pool) getConn(address string, serverNameOverride ...string) (*grpc.Clie
 	cacheKey := fmt.Sprintf("%s|%s", address, resolvedServerName)
 
 	if conn, ok := p.conns[cacheKey]; ok {
-		state := conn.GetState()
-		if state == connectivity.Shutdown || state == connectivity.TransientFailure {
-			conn.Close()
+		state := conn.conn.GetState()
+		if state == connectivity.Shutdown {
+			p.retireLocked(conn, "gRPC shutdown")
 			delete(p.conns, cacheKey)
 		} else {
 			return conn, nil
@@ -166,16 +177,113 @@ func (p *Pool) getConn(address string, serverNameOverride ...string) (*grpc.Clie
 		return nil, err
 	}
 
-	p.conns[cacheKey] = conn
-	return conn, nil
+	pooled := &pooledConnection{conn: conn, pool: p, key: cacheKey}
+	p.conns[cacheKey] = pooled
+	return pooled, nil
 }
 
 // Close closes all cached connections.
 func (p *Pool) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.closed = true
 	for addr, conn := range p.conns {
-		conn.Close()
+		conn.conn.Close()
 		delete(p.conns, addr)
 	}
+	for conn, timer := range p.retired {
+		timer.Stop()
+		conn.conn.Close()
+		delete(p.retired, conn)
+	}
+}
+
+func (p *Pool) retireLocked(conn *pooledConnection, reason string) {
+	if conn.retiring {
+		return
+	}
+	conn.retiring = true
+	log.Printf("agentclient: retire %s reason=%s active_calls=%d", conn.key, reason, conn.active)
+	if conn.active == 0 {
+		conn.conn.Close()
+		return
+	}
+	p.retired[conn] = time.AfterFunc(p.drainTimeout, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if _, found := p.retired[conn]; found {
+			log.Printf("agentclient: drain expired %s active_calls=%d", conn.key, conn.active)
+			delete(p.retired, conn)
+			conn.conn.Close()
+		}
+	})
+}
+
+type pooledConnection struct {
+	conn     *grpc.ClientConn
+	pool     *Pool
+	key      string
+	active   int
+	retiring bool
+}
+
+func (c *pooledConnection) acquire() (func(), error) {
+	p := c.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || c.retiring {
+		return nil, status.Error(codes.Unavailable, "agent endpoint retired; obtain a fresh client")
+	}
+	c.active++
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		c.active--
+		if c.retiring && c.active == 0 {
+			if timer, found := p.retired[c]; found {
+				timer.Stop()
+				delete(p.retired, c)
+				c.conn.Close()
+			}
+		}
+	}, nil
+}
+
+func (c *pooledConnection) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	release, err := c.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return c.conn.Invoke(ctx, method, args, reply, opts...)
+}
+
+func (c *pooledConnection) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	release, err := c.acquire()
+	if err != nil {
+		return nil, err
+	}
+	stream, err := c.conn.NewStream(ctx, desc, method, opts...)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	var once sync.Once
+	done := func() { once.Do(release) }
+	stop := context.AfterFunc(stream.Context(), done)
+	return &drainingStream{ClientStream: stream, serverStreams: desc.ServerStreams, done: func() { stop(); done() }}, nil
+}
+
+type drainingStream struct {
+	grpc.ClientStream
+	serverStreams bool
+	done          func()
+}
+
+func (s *drainingStream) RecvMsg(message any) error {
+	err := s.ClientStream.RecvMsg(message)
+	if err != nil || !s.serverStreams {
+		s.done()
+	}
+	return err
 }

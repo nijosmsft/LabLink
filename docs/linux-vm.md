@@ -241,6 +241,14 @@ state, stop the builder when the host is reachable, and keep or restore the
 exact operation disk attachment. Unrelated data disks are never adopted,
 detached, or removed.
 
+Dedicated image builders have automatic checkpoints disabled before their first
+boot and on reuse; ordinary Windows VMs keep their checkpoint settings.
+Detachment follows disk-parent chains, not just filenames, so an automatic
+checkpoint's temporary AVHDX cannot be mistaken for an already-detached disk.
+An in-progress merge is given a bounded wait; existing checkpoint references
+fail explicitly and are preserved for diagnosis. Publication independently
+rejects any active, mounted or checkpoint-referenced staging VHDX before moving it.
+
 After detach, the host validates the VHDX, computes SHA-256, publishes the VHDX
 and metadata atomically, and marks both read-only. Status validation rechecks
 the published hash, source identity, signer, virtual size, type, and block size.
