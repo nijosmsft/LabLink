@@ -16,7 +16,7 @@ import (
 
 func diskReferenceFixture(root, mode string) string {
 	return fmt.Sprintf(`
-$root = %s
+$root = [IO.Path]::GetFullPath(%s)
 $mode = %s
 $target = Join-Path $root 'stage.vhdx'
 $child = Join-Path $root 'checkpoint.avhdx'
@@ -202,4 +202,19 @@ func TestDiskReferenceInspectionRejectsParentCycles(t *testing.T) {
 	if !strings.Contains(out, "VHD_PARENT_CYCLE_OR_DEPTH") {
 		t.Fatalf("cyclic disk chain did not fail explicitly: %s", out)
 	}
+
+}
+
+func TestDiskReferenceNormalizesEquivalentPaths(t *testing.T) {
+	runDiskScript(t, linuxImageDiskReferencesPowerShell+`
+function Get-VHD {
+    [CmdletBinding()]param($Path)
+    throw 'matching the same canonical disk must not read its parent'
+}
+$spelled = Join-Path $env:SystemRoot '..\LabLinkFixture\stage.vhdx'
+$canonical = [IO.Path]::GetFullPath($spelled)
+if (-not (Test-LabLinkVHDReference $canonical $spelled)) {
+    throw 'equivalent names for the same disk were not recognized'
+}
+`, true)
 }

@@ -4,6 +4,7 @@ package hyperv
 // checkpoint is active or merging. Exact filename checks cannot prove detach.
 const linuxImageDiskReferencesPowerShell = `
 function Test-LabLinkVHDReference([string]$Path, [string]$Target) {
+    $Target = [IO.Path]::GetFullPath($Target)
     $current = $Path
     $seen = @{}
     while ($current) {
